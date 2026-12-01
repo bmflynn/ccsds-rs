@@ -245,7 +245,7 @@ impl VCDUHeader {
         if ver == 0 {
             return Self::decode_v1(dat);
         }
-        return Self::decode_v2(dat);
+        Self::decode_v2(dat)
     }
 
     /// Return true if the frame is an unknown format.

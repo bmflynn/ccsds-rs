@@ -341,7 +341,7 @@ impl RsOpts {
     }
 }
 
-//// The result of performing RS.
+/// The result of performing RS.
 pub struct RsData {
     /// Output payload. [Payload::data] and [Payload::parity] hold the corrected code block if
     /// `integrity` is [Integrity::Ok] or [Integrity::Corrected], otherwise the original data.
@@ -482,8 +482,11 @@ mod tests {
         let last = bad.len() - 1;
         bad[last] ^= 0x01; // parity byte error
 
-        let out: Vec<RsData> =
-            reed_solomon(vec![Payload::new(&bad)].into_iter(), RsOpts::new(interleave)).collect();
+        let out: Vec<RsData> = reed_solomon(
+            vec![Payload::new(&bad)].into_iter(),
+            RsOpts::new(interleave),
+        )
+        .collect();
 
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].integrity, Integrity::Corrected);

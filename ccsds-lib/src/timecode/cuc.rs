@@ -66,13 +66,13 @@ impl PField {
 /// This decoder will fail if the p-field is **NOT** present.
 pub struct PFieldDecoder {
     epoch: Epoch,
+    /// Number of nanos per fine time tick
     fine_nanos: u32,
 }
 
 impl PFieldDecoder {
     /// Use the provided epoch (TAI).
     pub fn new(
-        self,
         year: i32,
         month: u8,
         day: u8,
@@ -85,7 +85,7 @@ impl PFieldDecoder {
             epoch: hifitime::Epoch::from_gregorian_tai(
                 year, month, day, hour, minute, second, nanos,
             ),
-            fine_nanos: self.fine_nanos,
+            fine_nanos: 1,
         }
     }
 
@@ -189,6 +189,15 @@ impl TimecodeDecoder for Decoder {
     }
 }
 
+/// Decode CUC timecode from bytes.
+///
+/// # Arguments
+/// * `buf` - Bytes to decode from
+/// * `epoch` - Timecode epoch
+/// * `num_basic` - Number of bytes for the basic time value
+/// * `num_fine` - Number of bytes for the fine time counter
+/// * `fine_nanos` - Number of nanosecods per fine time count. This is essentially a
+///   multiplier for the fine time counter.
 fn decode_cuc(
     buf: &[u8],
     epoch: &Epoch,

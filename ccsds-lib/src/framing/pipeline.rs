@@ -109,7 +109,7 @@ where
     I: Iterator<Item = Payload> + Send + 'static,
 {
     let mut counters: HashMap<u16, u32> = HashMap::default();
-    payloads.filter_map(move |payload| {
+    payloads.map(move |payload| {
         let mut frame = Frame::decode(&payload.data);
         let header = &frame.header;
         let mut missing = 0;
@@ -122,7 +122,7 @@ where
         }
         frame.state = Some(Counter { missing, duplicate });
         counters.insert(header.vcid, header.counter);
-        Some(frame)
+        frame
     })
 }
 

@@ -87,10 +87,11 @@ impl Summary {
 
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize, Deserialize)]
 pub enum FrameType {
-    AOS,
+    Aos,
 }
 
 /// General purpose framing that extracts all contained frames to the provided path.
+#[allow(clippy::too_many_arguments)]
 pub fn frame_aos<O: AsRef<Path>>(
     input: InputReader,
     length: usize,
@@ -156,6 +157,7 @@ pub fn frame_aos<O: AsRef<Path>>(
     Ok(summary)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn decode<O: AsRef<Path>, S: AsRef<Path>>(
     sc: &Spacecraft,
     input: &str,
