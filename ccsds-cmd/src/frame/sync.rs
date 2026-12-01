@@ -22,17 +22,20 @@ pub fn synchronize(
 
     for each in ccsds::framing::synchronize(reader, opts) {
         match each {
-            Ok(mut block) => {
+            Ok(block) => {
                 debug!(loc=?block.loc, last=block.last, "found");
                 if let Some(f) = output.as_mut() {
                     if !no_asm {
-                        f.write_all(asm)?;
+                        f.write_all(block.payload.asm())?;
                     }
                     if pn {
-                        denoiser.derandomize_inplace(&mut block.data);
-                        f.write_all(&block.data)?;
+                        let data = denoiser.derandomize(block.payload.data());
+                        f.write_all(&data)?;
+                        let data = denoiser.derandomize(block.payload.parity());
+                        f.write_all(&data)?;
                     } else {
-                        f.write_all(&block.data)?;
+                        f.write_all(block.payload.data())?;
+                        f.write_all(block.payload.parity())?;
                     }
                 }
                 let loc = block.loc;

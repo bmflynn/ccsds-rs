@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Framing stages pass a `Payload` (ASM, data, parity) instead of `Vec<u8>`. This is a breaking
+  change: `Block::data` is now `Block::payload`, `RsData::data` is now `RsData::payload`, and
+  `ReedSolomon` implementations must add `split_parity`. `reed_solomon` keeps the parity in
+  `Payload::parity`, and `RsOpts::remove_parity` is removed.
 - `Summary::apids` is keyed by `PacketKey` (`vcid`, `apid`) and serializes as a list of pairs.
 - `PacketApidTimeDecoder::with_spacecraft` uses the spacecraft config VCID. Packets with no VCID
   use the first decoder configured for the APID.

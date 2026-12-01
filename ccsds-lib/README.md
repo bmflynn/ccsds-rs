@@ -57,7 +57,7 @@ let rs_opts = RsOpts::new(interleave)
 
 let file = BufReader::new(File::open("snpp.dat").unwrap());
 let cadus = decode_cadus(file, SyncOpts::new(block_len), true, Some(rs_opts));
-let frames = cadus.map(|c| Frame::decode(&c.0));
+let frames = cadus.map(|c| c.0.frame());
 let packets = packet_decoder(frames, izone_len, ocf, fec, fhec);
 ```
 

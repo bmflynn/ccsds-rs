@@ -270,9 +270,9 @@ fn bench_rs_pipeline(c: &mut Criterion) {
         b.iter(|| {
             let cadus = synchronize(Cursor::new(data.clone()), SyncOpts::new(BLOCK_LEN))
                 .map_while(Result::ok)
-                .map(|c| c.data);
+                .map(|c| c.payload);
             let cadus = derandomize(cadus);
-            let cadus = reed_solomon(cadus, RsOpts::new(4)).map(|r| r.data);
+            let cadus = reed_solomon(cadus, RsOpts::new(4)).map(|r| r.payload);
             let n = frame_decoder(cadus).count();
             assert!(n > 0);
         });

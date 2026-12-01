@@ -14,7 +14,7 @@
 //!
 //! fn example() {
 //!     let file = BufReader::new(File::open("snpp.dat").unwrap());
-//!     let cadus = synchronize(file, SyncOpts::new(block_len)).map_while(Result::ok).map(|b| b.data);
+//!     let cadus = synchronize(file, SyncOpts::new(block_len)).map_while(Result::ok).map(|b| b.payload);
 //!     let cadus = derandomize(cadus);
 //!     let rs_opts = RsOpts::new(interleave)
 //!         .with_virtual_fill(virtual_fill)
@@ -22,7 +22,7 @@
 //!         .with_detection(true);
 //!     let cadus = reed_solomon(cadus, rs_opts)
 //!         .filter(|r| r.integrity.ok());
-//!     let frames = frame_decoder(cadus.map(|r| r.data));
+//!     let frames = frame_decoder(cadus.map(|r| r.payload));
 //! }
 //! ```
 
@@ -50,6 +50,104 @@ pub const OCF_LEN: usize = 4;
 pub const FEC_LEN: usize = 2;
 /// Length of the frame header error control field
 pub const FHEC_LEN: usize = 2;
+
+/// Payload is the in-flight framing data unit. It will contain all the original
+/// data, including the ASM, CADU or frame data, and parity bytes if available.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Payload {
+    asm: Vec<u8>,
+    data: Vec<u8>,
+    parity: Vec<u8>,
+    state: Option<Counter>,
+}
+
+impl Payload {
+    pub fn new(data: &[u8]) -> Self {
+        Payload {
+            asm: Vec::default(),
+            data: data.to_vec(),
+            parity: Vec::default(),
+            state: None,
+        }
+    }
+    pub fn with_asm(mut self, asm: &[u8]) -> Self {
+        self.asm = asm.to_vec();
+        self
+    }
+
+    pub fn with_parity(mut self, parity: &[u8]) -> Self {
+        self.parity = parity.to_vec();
+        self
+    }
+
+    pub fn with_data(mut self, data: &[u8]) -> Self {
+        self.data = data.to_vec();
+        self
+    }
+
+    pub fn with_state(mut self, state: Counter) -> Self {
+        self.state = Some(state);
+        self
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data[..]
+    }
+
+    pub fn asm(&self) -> &[u8] {
+        &self.asm[..]
+    }
+
+    pub fn parity(&self) -> &[u8] {
+        &self.parity[..]
+    }
+
+    /// Length of the entire payload ASM + data + parity
+    pub fn len(&self) -> usize {
+        self.asm.len() + self.cadu_len()
+    }
+
+    /// True if the payload has no ASM, data or parity bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Just the CADU payload (frame)
+    pub fn frame_len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// CADU does not include the ASM
+    pub fn cadu_len(&self) -> usize {
+        self.data.len() + self.parity.len()
+    }
+
+    pub fn frame(&self) -> Frame {
+        let mut frame = Frame::decode(&self.data);
+        frame.state = self.state.clone();
+        frame
+    }
+
+    pub fn all(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(self.asm.len() + self.data.len() + self.parity.len());
+        data.extend(&self.asm);
+        data.extend(&self.data);
+        data.extend(&self.parity);
+        data
+    }
+}
+
+impl From<Vec<u8>> for Payload {
+    fn from(value: Vec<u8>) -> Self {
+        Payload::new(&value)
+    }
+}
+
+impl From<&[u8]> for Payload {
+    fn from(value: &[u8]) -> Self {
+        Payload::new(value)
+    }
+}
 
 /// Counter keeps track of the frame counter state
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -309,6 +407,46 @@ pub fn missing_frames(cur: u32, last: u32, counter_max: u32) -> u32 {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn payload_accessors_return_their_own_fields() {
+        let p = Payload::new(&[1, 2, 3])
+            .with_asm(&[0xa, 0xb])
+            .with_parity(&[9, 8, 7, 6]);
+
+        assert_eq!(p.asm(), [0xa, 0xb]);
+        assert_eq!(p.data(), [1, 2, 3]);
+        assert_eq!(p.parity(), [9, 8, 7, 6]);
+    }
+
+    #[test]
+    fn payload_lengths() {
+        let p = Payload::new(&[1, 2, 3])
+            .with_asm(&[0xa, 0xb])
+            .with_parity(&[9, 8, 7, 6]);
+
+        assert_eq!(p.frame_len(), 3);
+        assert_eq!(p.cadu_len(), 7);
+        assert_eq!(p.len(), 9);
+    }
+
+    #[test]
+    fn payload_all_is_asm_data_parity() {
+        let p = Payload::new(&[1, 2, 3])
+            .with_asm(&[0xa, 0xb])
+            .with_parity(&[9, 8]);
+
+        assert_eq!(p.all(), [0xa, 0xb, 1, 2, 3, 9, 8]);
+    }
+
+    #[test]
+    fn payload_from_bytes_has_no_asm_or_parity() {
+        let p = Payload::from(vec![1u8, 2, 3]);
+
+        assert_eq!(p.data(), [1, 2, 3]);
+        assert!(p.asm().is_empty());
+        assert!(p.parity().is_empty());
+    }
 
     #[test]
     fn decode_vcduheader() {

@@ -8,8 +8,8 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use clap::ValueEnum;
 
-use ccsds::framing::RsOpts;
 use ccsds::framing::{decode_cadus, Frame, Integrity, SyncOpts, Vcid};
+use ccsds::framing::{Payload, RsOpts};
 use serde::{Deserialize, Serialize};
 use spacecrafts::Spacecraft;
 use tracing::info;
@@ -45,8 +45,8 @@ pub struct Summary {
 }
 
 impl Summary {
-    pub fn collect_cadu(&mut self, data: &[u8], integrity: Option<&Integrity>) {
-        self.total_bytes += data.len();
+    pub fn collect_cadu(&mut self, payload: &Payload, integrity: Option<&Integrity>) {
+        self.total_bytes += payload.cadu_len();
         self.total_frames += 1;
         if let Some(integrity) = integrity {
             match integrity {
@@ -132,10 +132,10 @@ pub fn frame_aos<O: AsRef<Path>>(
         None => None,
     };
 
-    for (data, integrity) in cadus {
-        summary.collect_cadu(&data, integrity.as_ref());
+    for (payload, integrity) in cadus {
+        summary.collect_cadu(&payload, integrity.as_ref());
 
-        let frame = Frame::decode(&data);
+        let frame = Frame::decode(payload.data());
         if !include.is_empty() && !include.contains(&frame.header.vcid) {
             continue;
         }

@@ -3,7 +3,7 @@ use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result};
+use crate::{framing::Payload, Error, Result};
 
 /// The possible integrity dispositions
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -47,10 +47,10 @@ pub trait ReedSolomon: Send + Sync {
     ///
     /// `cadu_dat` must already be derandomized and be of expected length for this algorithm. This
     /// algorithm may also choose to skip performance of the algorithm, e.g., for VCID fill frames.
-    ///
-    /// The algorithm will remove any parity bytes such that the returned data is just the frame
-    /// bytes.
     fn perform(&self, cadu_dat: &[u8]) -> Result<(Integrity, Vec<u8>)>;
+
+    /// Split the RS codeblock into message, and parity bytes.
+    fn split_parity(&self, dat: &[u8]) -> (Vec<u8>, Vec<u8>);
 }
 
 /// Deinterleave an interleaved RS block (code block + check symbols).
@@ -119,10 +119,11 @@ impl DefaultReedSolomon {
     }
 
     /// If `false` no data correction will be performed. Any data that has detected errors will get
-    /// the integrity value [Integrity::NotCorrected] and check symbols will _NOT_ be removed.
+    /// the integrity value [Integrity::NotCorrected] and the data is returned unchanged.
     ///
-    /// If `true` (default), correction will be attempted and check symbols will be removed if the
-    /// integrity is one of [Integrity::Ok] or [Integrity::Corrected].
+    /// If `true` (default), correction will be attempted.
+    ///
+    /// In both cases check symbols are removed unless [Self::with_remove_parity] is `false`.
     pub fn with_correction(mut self, enabled: bool) -> Self {
         self.correct = enabled;
         self
@@ -137,19 +138,29 @@ impl DefaultReedSolomon {
         self
     }
 
-    /// When true, remove the parity bytes from the end of the code block.
+    /// When true (default), remove the parity bytes from the end of the code block.
+    ///
+    /// The [reed_solomon](super::reed_solomon) pipeline stage sets this to `false` and splits the
+    /// parity off with [ReedSolomon::split_parity] so it is kept in [Payload::parity].
     pub fn with_remove_parity(mut self, enabled: bool) -> Self {
         self.remove_parity = enabled;
         self
     }
 
-    fn can_correct(block: &[u8], interleave: u8, virtual_fill: usize) -> bool {
-        block.len() + virtual_fill == N as usize * interleave as usize
+    /// Return `data` without the trailing parity bytes, if configured to remove them.
+    ///
+    /// `data` must have any virtual fill already removed.
+    fn finish(&self, data: &[u8]) -> Vec<u8> {
+        if self.remove_parity {
+            let parity_len = self.interleave as usize * self.parity_len;
+            data[..data.len().saturating_sub(parity_len)].to_vec()
+        } else {
+            data.to_vec()
+        }
     }
 
-    fn remove_parity<'a>(&self, cadu_dat: &'a [u8]) -> &'a [u8] {
-        let parity_len = self.interleave as usize * self.parity_len;
-        &cadu_dat[..cadu_dat.len() - parity_len]
+    fn can_correct(block: &[u8], interleave: u8, virtual_fill: usize) -> bool {
+        block.len() + virtual_fill == N as usize * interleave as usize
     }
 }
 
@@ -160,7 +171,7 @@ impl ReedSolomon for DefaultReedSolomon {
     /// detects errors but does not perform the correction. If errors are detected the integrity
     /// will be [Integrity::NotCorrected]. This can save a significant amount of CPU.
     ///
-    /// Check symbols are always removed before returning, if configured.
+    /// Check symbols are removed before returning, if configured.
     fn perform(&self, cadu_dat: &[u8]) -> Result<(Integrity, Vec<u8>)> {
         if !DefaultReedSolomon::can_correct(cadu_dat, self.interleave, self.virtual_fill) {
             return Err(Error::IntegrityAlgorithm(format!(
@@ -172,12 +183,7 @@ impl ReedSolomon for DefaultReedSolomon {
 
         // Basically, just removing parity
         if !self.correct && !self.detect {
-            let cadu_dat = if self.remove_parity {
-                self.remove_parity(cadu_dat)
-            } else {
-                cadu_dat
-            };
-            return Ok((Integrity::NotCorrected, cadu_dat.to_vec()));
+            return Ok((Integrity::NotCorrected, self.finish(cadu_dat)));
         }
 
         // If using virtual fill, it gets added to the start of our CADU data
@@ -198,13 +204,10 @@ impl ReedSolomon for DefaultReedSolomon {
             // If not doing correction, only detection, just bail at the first detected error
             if !self.correct {
                 if has_errors(msg) {
-                    // We have errors, no need to check other messages
-                    let data = if self.remove_parity {
-                        self.remove_parity(cadu_dat)
-                    } else {
-                        cadu_dat
-                    };
-                    return Ok((Integrity::NotCorrected, data[self.virtual_fill..].to_vec()));
+                    return Ok((
+                        Integrity::NotCorrected,
+                        self.finish(&cadu_dat[self.virtual_fill..]),
+                    ));
                 }
                 // No errors in this message, so skip correction
                 continue;
@@ -214,12 +217,10 @@ impl ReedSolomon for DefaultReedSolomon {
             match zult.state {
                 RSState::Uncorrectable(_) => {
                     // Bail if there is any single uncorrectable message in this block
-                    let data = if self.remove_parity {
-                        self.remove_parity(cadu_dat)
-                    } else {
-                        cadu_dat
-                    };
-                    return Ok((Integrity::Uncorrectable, data[self.virtual_fill..].to_vec()));
+                    return Ok((
+                        Integrity::Uncorrectable,
+                        self.finish(&cadu_dat[self.virtual_fill..]),
+                    ));
                 }
                 RSState::Corrected(num) => {
                     num_corrected += num;
@@ -237,19 +238,19 @@ impl ReedSolomon for DefaultReedSolomon {
             corrected = cadu_dat.to_vec();
         }
 
-        let zult = if self.remove_parity {
-            self.remove_parity(&corrected)
-        } else {
-            &corrected
-        };
-
         // Remove any added virtual fill zeros
-        let zult = &zult[self.virtual_fill..];
+        let zult = self.finish(&corrected[self.virtual_fill..]);
 
         match num_corrected {
-            0 => Ok((Integrity::Ok, zult.to_vec())),
-            _ => Ok((Integrity::Corrected, zult.to_vec())),
+            0 => Ok((Integrity::Ok, zult)),
+            _ => Ok((Integrity::Corrected, zult)),
         }
+    }
+
+    fn split_parity(&self, cadu_dat: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let parity_len = self.interleave as usize * self.parity_len;
+        let split = cadu_dat.len().saturating_sub(parity_len);
+        (cadu_dat[..split].to_vec(), cadu_dat[split..].to_vec())
     }
 }
 
@@ -271,7 +272,6 @@ pub struct RsOpts {
     pub buffer_size: usize,
     pub detect: bool,
     pub correct: bool,
-    pub remove_parity: bool,
     pub drop_uncorrectable: bool,
     pub skip_ccsds_fill: Option<u16>,
 }
@@ -287,7 +287,6 @@ impl RsOpts {
             detect: true,
             correct: true,
             buffer_size: Self::DEFAULT_BUFFER_SIZE,
-            remove_parity: true,
             drop_uncorrectable: true,
             skip_ccsds_fill: None,
         }
@@ -335,6 +334,7 @@ impl RsOpts {
         self
     }
 
+    /// Do not perform RS on a CCSDS frame that has the given scid and VCID 63.
     pub fn with_skip_ccsds_fill(mut self, scid: u16) -> Self {
         self.skip_ccsds_fill = Some(scid);
         self
@@ -343,10 +343,10 @@ impl RsOpts {
 
 //// The result of performing RS.
 pub struct RsData {
-    /// Output data. Data will be the corrected result if `integrity` is [Integrity::Ok],
-    /// [Integrity::Corrected], otherwise it will be the original data. In all cases the
-    /// parity bytes are removed.
-    pub data: Vec<u8>,
+    /// Output payload. [Payload::data] and [Payload::parity] hold the corrected code block if
+    /// `integrity` is [Integrity::Ok] or [Integrity::Corrected], otherwise the original data.
+    /// The parity bytes are split out of the data and are available from [Payload::parity].
+    pub payload: Payload,
     /// The result of performing RS
     pub integrity: Integrity,
 }
@@ -469,6 +469,27 @@ mod tests {
             assert_eq!(data.len(), data_len(interleave), "interleave={interleave}");
             assert_eq!(data, expected_data(interleave), "interleave={interleave}");
         }
+    }
+
+    #[test]
+    fn test_pipeline_payload_parity_is_corrected() {
+        use crate::framing::{pipeline::reed_solomon, Payload};
+
+        let interleave = 4u8;
+        let good = fixture_cadu(interleave);
+        let mut bad = good.clone();
+        bad[10] ^= 0xff; // data byte error
+        let last = bad.len() - 1;
+        bad[last] ^= 0x01; // parity byte error
+
+        let out: Vec<RsData> =
+            reed_solomon(vec![Payload::new(&bad)].into_iter(), RsOpts::new(interleave)).collect();
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].integrity, Integrity::Corrected);
+        let split = data_len(interleave);
+        assert_eq!(out[0].payload.data(), &good[..split]);
+        assert_eq!(out[0].payload.parity(), &good[split..]);
     }
 
     #[test]

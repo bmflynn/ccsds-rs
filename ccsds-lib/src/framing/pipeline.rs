@@ -10,27 +10,27 @@ use crate::framing::{
     reed_solomon::{RsBackend, RsData, RsOpts},
     DefaultDerandomizer, DefaultReedSolomon, Derandomizer, Frame, ReedSolomon, VCDUHeader,
 };
-use crate::framing::{Block, Counter, Integrity, PacketDemux, ASM};
+use crate::framing::{Block, Counter, Integrity, PacketDemux, Payload, ASM};
 use crate::spacepacket::Packet;
 use crate::Result;
 
 /// Perform derandomization on each input [Block] using [DefaultDerandomizer].
-pub fn derandomize<I>(cadus: I) -> impl Iterator<Item = Vec<u8>>
+pub fn derandomize<I>(cadus: I) -> impl Iterator<Item = Payload>
 where
-    I: Iterator<Item = Vec<u8>>,
+    I: Iterator<Item = Payload>,
 {
     let pn = DefaultDerandomizer;
 
     cadus.map(move |mut cadu| {
-        pn.derandomize_inplace(&mut cadu);
+        pn.derandomize_inplace(&mut cadu.data);
         cadu
     })
 }
 
 /// Options used for synchronization
 pub struct SyncOpts {
-    asm: Vec<u8>,
-    length: usize,
+    pub asm: Vec<u8>,
+    pub length: usize,
 }
 
 impl SyncOpts {
@@ -77,23 +77,23 @@ pub fn decode_cadus<R>(
     sync: SyncOpts,
     pn: bool,
     rs: Option<RsOpts>,
-) -> impl Iterator<Item = (Vec<u8>, Option<Integrity>)>
+) -> impl Iterator<Item = (Payload, Option<Integrity>)>
 where
     R: Read + Send + 'static,
 {
-    let mut cadus: Box<dyn Iterator<Item = Vec<u8>> + Send> = Box::new(
+    let mut cadus: Box<dyn Iterator<Item = Payload> + Send> = Box::new(
         synchronize(reader, sync)
             .map_while(Result::ok)
-            .map(|b| b.data),
+            .map(|b| b.payload),
     );
 
     if pn {
         cadus = Box::new(derandomize(cadus));
     }
 
-    let rs_cadus: Box<dyn Iterator<Item = (Vec<u8>, Option<Integrity>)> + Send> =
+    let rs_cadus: Box<dyn Iterator<Item = (Payload, Option<Integrity>)> + Send> =
         if let Some(opts) = rs {
-            Box::new(reed_solomon(cadus, opts).map(|r| (r.data, Some(r.integrity))))
+            Box::new(reed_solomon(cadus, opts).map(|r| (r.payload, Some(r.integrity))))
         } else {
             Box::new(cadus.map(|data| (data, None)))
         };
@@ -106,11 +106,11 @@ where
 /// Frames produced will always have a non-`None` [Frame::state].
 pub fn frame_decoder<I>(payloads: I) -> impl Iterator<Item = Frame> + Send + 'static
 where
-    I: Iterator<Item = Vec<u8>> + Send + 'static,
+    I: Iterator<Item = Payload> + Send + 'static,
 {
     let mut counters: HashMap<u16, u32> = HashMap::default();
-    payloads.filter_map(move |data| {
-        let mut frame = Frame::decode(&data);
+    payloads.filter_map(move |payload| {
+        let mut frame = Frame::decode(&payload.data);
         let header = &frame.header;
         let mut missing = 0;
         let mut duplicate = false;
@@ -126,9 +126,9 @@ where
     })
 }
 
-fn do_reed_solomon<I>(frames: I, opts: RsOpts, result_tx: Sender<RsData>)
+fn do_reed_solomon<I>(cadus: I, opts: RsOpts, result_tx: Sender<RsData>)
 where
-    I: Iterator<Item = Vec<u8>> + Send + 'static,
+    I: Iterator<Item = Payload> + Send + 'static,
 {
     // Thread pool to host the  RS computation tasks. 1 job per frame, which results in
     // `interleave` computations per frame as a single job.
@@ -147,7 +147,10 @@ where
             DefaultReedSolomon::new(opts.interleave)
                 .with_detection(opts.detect)
                 .with_correction(opts.correct)
-                .with_virtual_fill(opts.virtual_fill),
+                .with_virtual_fill(opts.virtual_fill)
+                // Keep the parity so it comes from the same (possibly corrected) code block as
+                // the data. It is split off below.
+                .with_remove_parity(false),
         ),
     };
 
@@ -158,17 +161,19 @@ where
     std::thread::Builder::new()
         .name("reed_solomon::submit".into())
         .spawn(move || {
-            for data in frames {
+            for mut payload in cadus {
                 let rs = rs.clone();
                 let (job_tx, job_rx) = crossbeam::channel::bounded(1);
                 pool.spawn(move || {
-                    let (integrity, data) = match rs.perform(&data) {
+                    let (integrity, codeblock) = match rs.perform(&payload.data) {
                         Ok(v) => v,
                         Err(err) => panic!("rs failed: {err:?}"),
                     };
+                    let (data, parity) = rs.split_parity(&codeblock);
+                    payload = payload.with_data(&data).with_parity(&parity);
 
                     job_tx
-                        .send(RsData { data, integrity })
+                        .send(RsData { payload, integrity })
                         .expect("failed to send frame");
                 });
 
@@ -195,7 +200,7 @@ where
 
 /// Perform ReedSolomon error correction using [DefaultReedSolomon].
 ///
-/// Works with any `Vec<u8>`.
+/// Works with any [Payload].
 ///
 /// RS is the most computationally expensive operation in the decoding process. A pool of
 /// background threads is used to perform the algorithm in parallel. Each individual frame of data
@@ -203,15 +208,15 @@ where
 /// using [RsOpts::with_num_threads].
 ///
 /// # Arguments
-/// - `data` [Iterator] of `Vec<u8>` containing interleved RS message blocks and parity bytes.
+/// - `data` [Iterator] of [Payload] containing interleved RS message blocks and parity bytes.
 /// - `opts` Configuration for the ReedSolomon algorithm. For details see the associated
 ///   configuration functions on [DefaultReedSolomon].
 ///
 /// # Example
 /// ```
-/// use ccsds::framing::{reed_solomon, Integrity, RsOpts, RsData};
+/// use ccsds::framing::{reed_solomon, Integrity, Payload, RsOpts, RsData};
 ///
-/// let data_in = vec![vec![1u8; 1020]];
+/// let data_in = vec![Payload::from(vec![1u8; 1020])];
 /// let data_out: Vec<RsData> = reed_solomon(data_in.into_iter(), RsOpts::new(4)).collect();
 ///
 /// assert_eq!(data_out.len(), 1);
@@ -219,7 +224,7 @@ where
 /// ```
 pub fn reed_solomon<I>(data: I, opts: RsOpts) -> impl Iterator<Item = RsData>
 where
-    I: Iterator<Item = Vec<u8>> + Send + 'static,
+    I: Iterator<Item = Payload> + Send + 'static,
 {
     let (output_tx, output_rx) = crossbeam::channel::bounded(opts.buffer_size);
 
@@ -258,7 +263,7 @@ mod tests {
         Block {
             last: 0,
             loc: Loc { offset: 1, bit: 0 },
-            data: vec![0x40, vcid, c[1], c[2], c[3], 0x00],
+            payload: vec![0x40, vcid, c[1], c[2], c[3], 0x00].into(),
         }
     }
 
@@ -267,13 +272,13 @@ mod tests {
         Block {
             last: 0,
             loc: Loc { offset: 1, bit: 0 },
-            data: vec![0x00, vcid << 1, mc_count, vc_count, 0x00, 0x00],
+            payload: vec![0x00, vcid << 1, mc_count, vc_count, 0x00, 0x00].into(),
         }
     }
 
     /// Returns `(missing, duplicate)` for each frame.
     fn run(cadus: Vec<Block>) -> Vec<(u32, bool)> {
-        frame_decoder(cadus.into_iter().map(|c| c.data))
+        frame_decoder(cadus.into_iter().map(|c| c.payload))
             .filter_map(|f| match f.state {
                 Some(c) => Some((c.missing, c.duplicate)),
                 None => None,

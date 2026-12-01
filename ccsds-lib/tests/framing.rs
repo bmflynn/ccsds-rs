@@ -8,9 +8,9 @@ use common::fixture_path;
 fn do_framing_test(interleave: u8, block_len: usize, fixture: &str, expected: &[(Vcid, usize)]) {
     let file = File::open(fixture_path(fixture)).expect("Failed to open fixture file");
     let cadus = synchronize(file, SyncOpts::new(block_len)).map_while(Result::ok);
-    let cadus = derandomize(cadus.map(|b| b.data));
+    let cadus = derandomize(cadus.map(|b| b.payload));
     let cadus = reed_solomon(cadus, RsOpts::new(interleave));
-    let frames = frame_decoder(cadus.map(|r| r.data));
+    let frames = frame_decoder(cadus.map(|r| r.payload));
 
     let mut got_counts: HashMap<Vcid, usize> = HashMap::default();
     for frame in frames {
@@ -102,9 +102,9 @@ fn test_demux_packets_have_vcid() {
     let file = File::open(fixture_path("cadu/npp.20241206T173815.dat")).unwrap();
     let cadus = synchronize(file, SyncOpts::new(1020))
         .map_while(Result::ok)
-        .map(|b| b.data);
+        .map(|b| b.payload);
     let cadus = reed_solomon(derandomize(cadus), RsOpts::new(4));
-    let frames = frame_decoder(cadus.map(|r| r.data));
+    let frames = frame_decoder(cadus.map(|r| r.payload));
 
     let mut count = 0;
     for packet in PacketDemux::new(frames).with_defaults(0, false, false, true) {

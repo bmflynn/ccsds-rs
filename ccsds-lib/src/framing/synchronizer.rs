@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
 
 use super::bytes::Bytes;
+use crate::framing::Payload;
 use crate::{Error, Result};
 
 /// Default CCSDS attached sync marker.
@@ -104,6 +105,7 @@ pub(crate) struct Synchronizer<R>
 where
     R: Read + Send,
 {
+    asm: Vec<u8>,
     bytes: Bytes<R>,
     // Size of the block of data expected after an ASM
     block_size: usize,
@@ -133,6 +135,7 @@ where
         let bytes = Bytes::new(reader);
         let words = create_words(&patterns, &masks);
         Synchronizer {
+            asm: ASM.to_vec(),
             bytes,
             block_size,
             patterns,
@@ -146,6 +149,7 @@ where
     /// Use the specified attached sync marker rather than the defualt ([ASM]).
     pub fn with_asm(mut self, asm: &[u8]) -> Self {
         let (patterns, masks) = create_patterns(asm);
+        self.asm = asm.to_vec();
         self.words = create_words(&patterns, &masks);
         self.patterns = patterns;
         self.masks = masks;
@@ -264,13 +268,13 @@ where
     ///
     /// # Errors
     /// On [Error]s filling buffer
-    pub fn block(&mut self) -> Result<Vec<u8>> {
+    pub fn block(&mut self) -> Result<Payload> {
         if self.pattern_idx == 0 {
             // Byte aligned, no shifting required. If the stream ends before the block does,
             // `buf` is left as zeros.
             let mut buf = vec![0u8; self.block_size];
             self.bytes.fill(&mut buf)?;
-            return Ok(buf);
+            return Ok(Payload::new(&buf).with_asm(&self.asm));
         }
 
         // A shifted block takes bits from one more byte than its size. That byte is not
@@ -292,7 +296,7 @@ where
             .collect();
         self.bytes.consume(size);
 
-        Ok(buf)
+        Ok(Payload::new(&buf).with_asm(&self.asm))
     }
 }
 
@@ -319,7 +323,7 @@ pub struct Block {
     /// Where this block was found in the input stream
     pub loc: Loc,
     /// Data from the stream for this block
-    pub data: Vec<u8>,
+    pub payload: Payload,
 }
 
 /// Iterates over synchronized data in block size defined by the source [Synchronizer].
@@ -356,11 +360,7 @@ where
         };
         self.last = loc.offset;
         match self.scanner.block() {
-            Ok(block) => Some(Ok(Block {
-                loc,
-                last,
-                data: block,
-            })),
+            Ok(payload) => Some(Ok(Block { loc, last, payload })),
             Err(err) => Some(Err(err)),
         }
     }
@@ -474,14 +474,14 @@ mod tests {
             let expected = Loc { offset: 2, bit: 0 };
             assert_eq!(loc.unwrap(), expected);
             let block = scanner.block().expect("Expected block 1 to succeed");
-            assert_eq!(block, [0x01, 0x02]);
+            assert_eq!(block.data, [0x01, 0x02]);
 
             // Second block
             let loc = scanner.scan().expect("Expected scan 2 to succeed");
             let expected = Loc { offset: 7, bit: 0 };
             assert_eq!(loc.unwrap(), expected);
             let block = scanner.block().expect("Expected block 2 to succeed");
-            assert_eq!(block, [0x03, 0x04]);
+            assert_eq!(block.data, [0x03, 0x04]);
         }
 
         #[test]
@@ -501,8 +501,8 @@ mod tests {
                 // Reference: the original left_shift based implementation
                 let want_len = if k == 0 { block_size } else { block_size + 1 };
                 let expected = left_shift(&data[..want_len], k)[..block_size].to_vec();
-                assert_eq!(block, expected, "shift {k}");
-                assert_eq!(block.len(), block_size, "shift {k}");
+                assert_eq!(block.data, expected, "shift {k}");
+                assert_eq!(block.data.len(), block_size, "shift {k}");
 
                 // The byte after the block must be the next one read, whether it was
                 // pushed back (shifted) or never consumed (aligned).
@@ -537,15 +537,15 @@ mod tests {
             let loc = scanner.scan().expect("Expected scan 1 to succeed");
             let expected = Loc { offset: 2, bit: 7 };
             assert_eq!(loc.unwrap(), expected);
-            let block = scanner.block().expect("Expected block 1 to succeed");
-            assert_eq!(block, [0x01, 0x02]);
+            let payload = scanner.block().expect("Expected block 1 to succeed");
+            assert_eq!(payload.data, [0x01, 0x02]);
 
             // Second block
             let loc = scanner.scan().expect("Expected scan 2 to succeed");
             let expected = Loc { offset: 7, bit: 7 };
             assert_eq!(loc.unwrap(), expected);
-            let block = scanner.block().expect("Expected block 2 to succeed");
-            assert_eq!(block, [0x03, 0x04]);
+            let payload = scanner.block().expect("Expected block 2 to succeed");
+            assert_eq!(payload.data, [0x03, 0x04]);
         }
     }
 
@@ -655,7 +655,7 @@ mod tests {
             Synchronizer::new(reader, block_size)
                 .with_asm(asm)
                 .into_iter()
-                .map(|r| r.ok().map(|b| (b.loc.offset, b.loc.bit, b.data)))
+                .map(|r| r.ok().map(|b| (b.loc.offset, b.loc.bit, b.payload.data)))
                 .collect()
         }
 
