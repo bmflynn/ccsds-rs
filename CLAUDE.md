@@ -37,7 +37,7 @@ Built as a chain of iterator adapters. Each stage takes an `Iterator` and return
 
 The stage functions live in `framing/pipeline/`. The trait-based implementations (`DefaultDerandomizer`, `DefaultReedSolomon`, synchronizer) sit one level up in `framing/`. `pipeline::Pipeline` is a builder that wires the common chain and returns a boxed `Iterator<Item = Frame>`. Its block length is the CADU length minus the ASM length.
 
-`VCDUHeader::decode` accepts header versions 0 and 1 only. The docs say AOS is supported and TM (CCSDS 132.0-B-3) is not, but the comments in `decode_v1` and `decode_v2` and the doc comment on `decode` disagree about which spec each version follows. Check them before changing header parsing. `Frame::mpdu` takes `izone_length`, `trailer_length` and `fhec` as arguments, so callers must supply the per-spacecraft frame layout.
+`VCDUHeader::decode` accepts header versions 0 and 1 only. `Frame::mpdu` takes `izone_length`, `trailer_length` and `fhec` as arguments, so callers must supply the per-spacecraft frame layout.
 
 ### `ccsds-lib::spacepacket` and `timecode`
 

@@ -19,6 +19,28 @@ use crate::InputReader;
 // size of a single block of RS parity for 223/255
 const RS_PARITY_LEN: usize = 32;
 
+/// Counts of Reed-Solomon integrity results.
+#[derive(Default, Debug, Clone, Serialize)]
+pub struct IntegrityCounts {
+    pub corrected: usize,
+    pub uncorrectable: usize,
+    pub ok: usize,
+    pub error: usize,
+    pub not_performed: usize,
+}
+
+impl IntegrityCounts {
+    fn tally(&mut self, integrity: &Integrity) {
+        match integrity {
+            Integrity::Ok => self.ok += 1,
+            Integrity::Corrected => self.corrected += 1,
+            Integrity::Uncorrectable | Integrity::NotCorrected => self.uncorrectable += 1,
+            Integrity::NotPerformed => self.not_performed += 1,
+            Integrity::Failed => self.error += 1,
+        }
+    }
+}
+
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct Info {
     pub vcid: Vcid,
@@ -26,50 +48,36 @@ pub struct Info {
     pub total_bytes: usize,
     pub missing_frames: usize,
     pub duplicate_frames: usize,
+    #[serde(flatten)]
+    pub integrity: IntegrityCounts,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Summary {
+    pub total_cadus: usize,
+    pub cadu_bytes: usize,
     pub total_frames: usize,
     pub total_bytes: usize,
     pub missing_frames: usize,
     pub duplicate_frames: usize,
 
-    pub corrected: usize,
-    pub uncorrectable: usize,
-    pub ok: usize,
-    pub error: usize,
-    pub not_performed: usize,
+    #[serde(flatten)]
+    pub integrity: IntegrityCounts,
     pub with_rs: bool,
     pub vcids: HashMap<Vcid, Info>,
 }
 
 impl Summary {
     pub fn collect_cadu(&mut self, payload: &Payload, integrity: Option<&Integrity>) {
-        self.total_bytes += payload.cadu_len();
-        self.total_frames += 1;
+        self.cadu_bytes += payload.cadu_len();
+        self.total_cadus += 1;
         if let Some(integrity) = integrity {
-            match integrity {
-                Integrity::Ok => {
-                    self.ok += 1;
-                }
-                Integrity::Corrected => {
-                    self.corrected += 1;
-                }
-                Integrity::Uncorrectable | Integrity::NotCorrected => {
-                    self.uncorrectable += 1;
-                }
-                Integrity::NotPerformed => {
-                    self.not_performed += 1;
-                }
-                Integrity::Failed => {
-                    self.error += 1;
-                }
-            }
+            self.integrity.tally(integrity);
         }
     }
 
-    pub fn collect_frame(&mut self, frame: &Frame) {
+    /// Collect per-frame and per-VCID counts. Per-VCID integrity counts come from `integrity`.
+    pub fn collect_frame(&mut self, frame: &Frame, integrity: Option<&Integrity>) {
         self.total_frames += 1;
         self.total_bytes += frame.data.len();
 
@@ -77,6 +85,9 @@ impl Summary {
         channel.vcid = frame.header.vcid;
         channel.total_frames += 1;
         channel.total_bytes += frame.data.len();
+        if let Some(integrity) = integrity {
+            channel.integrity.tally(integrity);
+        }
         let counter = frame.state.clone().unwrap_or_default();
         channel.missing_frames += counter.missing as usize;
         self.missing_frames += counter.missing as usize;
@@ -143,8 +154,10 @@ pub fn frame_aos<O: AsRef<Path>>(
         if !exclude.is_empty() && exclude.contains(&frame.header.vcid) {
             continue;
         }
-        summary.collect_frame(&frame);
-        if let Some(Integrity::Uncorrectable | Integrity::Failed) = &integrity {
+        summary.collect_frame(&frame, integrity.as_ref());
+        if let Some(Integrity::Uncorrectable | Integrity::NotCorrected | Integrity::Failed) =
+            &integrity
+        {
             continue;
         }
 
@@ -210,8 +223,10 @@ pub fn render_json_summary(summary: &Summary) -> Result<String> {
 }
 
 const TEXT_TEMPLATE: &str = r#"======================================================================================================
+CADUs:         {{ summary.total_cadus }}
+CADU Bytes:    {{ summary.cadu_bytes }}
 Frames:        {{ summary.total_frames }}
-Bytes:         {{ summary.total_bytes }} 
+Bytes:         {{ summary.total_bytes }}
 Missing:       {{ summary.missing_frames}}
 Duplicate:     {{ summary.duplicate_frames }}
 Corrected:     {{ summary.corrected }}
@@ -258,4 +273,50 @@ pub fn write_text_summary<W: Write>(mut w: W, summary: &Summary) -> Result<()> {
         )
         .context("rendering text")?;
     w.write_all(content.as_bytes()).context("writing tempalte")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_counts_cadus_and_frames_separately() {
+        let payload = Payload::new(&[0u8; 892])
+            .with_asm(&[0u8; 4])
+            .with_parity(&[0u8; 124]);
+        let frame = Frame::decode(payload.data());
+
+        let mut summary = Summary::default();
+        summary.collect_cadu(&payload, None);
+        summary.collect_frame(&frame, None);
+
+        assert_eq!(summary.total_cadus, 1);
+        assert_eq!(summary.cadu_bytes, payload.cadu_len());
+        assert_eq!(summary.total_frames, 1);
+        assert_eq!(summary.total_bytes, 892);
+    }
+
+    #[test]
+    fn summary_tallies_integrity_per_vcid() {
+        let frame_for = |vcid: u16| {
+            let mut data = vec![0u8; 892];
+            data[1] = vcid as u8; // any value that decodes to a distinct VCID
+            Frame::decode(&data)
+        };
+        let f1 = frame_for(1);
+        let f6 = frame_for(6);
+        let (v1, v6) = (f1.header.vcid, f6.header.vcid);
+        assert_ne!(v1, v6);
+
+        let mut summary = Summary::default();
+        summary.collect_frame(&f1, Some(&Integrity::Corrected));
+        summary.collect_frame(&f6, Some(&Integrity::Ok));
+        summary.collect_frame(&f6, Some(&Integrity::NotCorrected));
+
+        assert_eq!(summary.vcids[&v1].integrity.corrected, 1);
+        assert_eq!(summary.vcids[&v6].integrity.ok, 1);
+        assert_eq!(summary.vcids[&v6].integrity.uncorrectable, 1);
+        // global counters come from collect_cadu only
+        assert_eq!(summary.integrity.ok, 0);
+    }
 }

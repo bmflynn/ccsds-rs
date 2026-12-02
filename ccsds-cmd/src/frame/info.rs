@@ -34,7 +34,7 @@ where
     let mut summary = Summary::default();
     for frame in frames {
         debug!(header=?frame.header, "frame");
-        summary.collect_frame(&frame);
+        summary.collect_frame(&frame, None);
     }
 
     write_text_summary(stdout(), &summary)
@@ -45,18 +45,13 @@ Frames:        {{ summary.total_frames }}
 Bytes:         {{ summary.total_bytes }} 
 Missing:       {{ summary.missing_frames}}
 ------------------------------------------------------------------------------------------------------
-VCID  Frames      Bytes       Missing     Corrected   Uncorr.     Ok          Error       NotPerf.
+VCID  Frames      Bytes       Missing
 ------------------------------------------------------------------------------------------------------
 {{ #each vcids }}
 {{ lpad 4 this.vcid }}
 {{~ lpad 12 this.total_frames }}
 {{~ lpad 12 this.total_bytes }}
 {{~ lpad 12 this.missing_frames }}
-{{~ lpad 12 this.corrected }}
-{{~ lpad 12 this.uncorrectable }}
-{{~ lpad 12 this.ok }}
-{{~ lpad 12 this.error }}
-{{~ lpad 12 this.not_performed }}
 {{/each}}
 "#;
 

@@ -11,7 +11,7 @@ to the [`CCSDS`] recommended specifications (Blue Books)
 Supports:
 - Framing
     - Supports AOS Transfer Frames (CCSDS 732.0-B-4)
-        * TM Transfer Frames (CCSDS 132.0-B-3) are not currently supported
+    - Supports TM Transfer Frames (CCSDS 132.0-B-3)
     - Stream synchronization
     - Deransomization (pseudo-noise removal)
     - Integrity checking/correcting
