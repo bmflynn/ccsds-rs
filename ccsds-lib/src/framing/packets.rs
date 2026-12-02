@@ -32,6 +32,9 @@ struct ChannelConfig {
 /// * Frame received with that contains errors ([Integrity::Uncorrectable](crate::framing),
 ///   [Integrity::NotCorrected](crate::framing))
 /// * Invalid MPDU first header pointer value
+/// * The previous packet is incomplete where the next frame's first header pointer says it ends.
+///   Any bytes between the end of a complete packet and the first header pointer are padding and
+///   are discarded.
 /// * Discontinuity in the frame counter from the current frame to the previous frame of the same
 ///   VCID.
 ///
@@ -176,8 +179,54 @@ where
             }
 
             if tracker.sync {
-                // If we have sync, add the MPDU data to the current tracker
-                tracker.cache.extend_from_slice(mpdu.payload());
+                if mpdu.has_header() && !mpdu.is_fill() {
+                    // The first header pointer marks where the previous packet ends. Use it
+                    // instead of assuming packets run back to back, because some spacecraft pad
+                    // the end of each frame with zeros.
+                    let payload = mpdu.payload();
+                    let offset = mpdu.header_offset();
+                    if offset > payload.len() {
+                        debug!(
+                            "invalid MPDU header offset; value={} buf size={}",
+                            offset,
+                            payload.len()
+                        );
+                        tracker.reset();
+                        continue 'next_frame;
+                    }
+                    let (head, rest) = payload.split_at(offset);
+                    tracker.cache.extend_from_slice(head);
+
+                    // Whatever the cache holds now is the previous packet, plus any padding.
+                    if !is_padding(&tracker.cache) {
+                        let need = PrimaryHeader::decode(&tracker.cache)
+                            .ok()
+                            .map(|h| h.len_minus1 as usize + 1 + PrimaryHeader::LEN);
+                        match need {
+                            Some(need) if tracker.cache.len() >= need => {
+                                let data = tracker.cache[..need].to_vec();
+                                self.ready.push_back(Packet {
+                                    header: PrimaryHeader::decode(&data)
+                                        .expect("failed to decode primary header"),
+                                    data,
+                                    vcid: Some(tracker.vcid),
+                                    offset: 0,
+                                });
+                            }
+                            _ => {
+                                debug!(
+                                    vcid = frame.header.vcid,
+                                    tracker = %tracker,
+                                    "partial packet ends before next header, dropping"
+                                );
+                            }
+                        }
+                    }
+                    tracker.cache = rest.to_vec();
+                } else {
+                    // No new packet starts in this frame, so all of it continues the current one
+                    tracker.cache.extend_from_slice(mpdu.payload());
+                }
             } else {
                 // No sync, check for the presence of a FPH (first packet header).
 
@@ -205,6 +254,12 @@ where
                 // We have valid packet header, so we have sync; init the cache
                 tracker.sync = true;
                 tracker.cache = mpdu.payload()[mpdu.header_offset()..].to_vec();
+            }
+
+            // Nothing but zero padding is left, so there is no packet to wait for.
+            if is_padding(&tracker.cache) {
+                tracker.cache.clear();
+                continue 'next_frame;
             }
 
             // Handle the case where there are not enough bytes to read a complete header and
@@ -240,6 +295,10 @@ where
                 tracker.cache = tail.to_vec();
                 self.ready.push_back(packet);
 
+                if is_padding(&tracker.cache) {
+                    tracker.cache.clear();
+                    break;
+                }
                 if tracker.cache.len() < PrimaryHeader::LEN {
                     break;
                 }
@@ -258,6 +317,14 @@ where
         // provide a ready frame if there are any.
         self.ready.pop_front()
     }
+}
+
+/// True if `buf` is empty or holds only zero bytes.
+///
+/// Some spacecraft pad the end of a frame with zeros after the last packet. A zero primary header
+/// reads as a valid 7 byte packet, so zero-only data is treated as padding and not as packets.
+fn is_padding(buf: &[u8]) -> bool {
+    buf.iter().all(|b| *b == 0)
 }
 
 #[derive(Clone, Debug)]
@@ -294,5 +361,94 @@ impl Display for VcidTracker {
             self.sync,
             self.cache.len(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME_LEN: usize = 64;
+    const MPDU_START: usize = 6;
+    // MPDU data bytes available in a frame
+    const AVAIL: usize = FRAME_LEN - MPDU_START - 2;
+
+    /// Build a packet of `total` bytes (primary header included) filled with `fill`.
+    fn packet(apid: u16, seq: u16, total: usize, fill: u8) -> Vec<u8> {
+        let mut d = vec![fill; total];
+        d[0..2].copy_from_slice(&apid.to_be_bytes());
+        d[2..4].copy_from_slice(&(0xc000 | seq).to_be_bytes());
+        d[4..6].copy_from_slice(&((total - PrimaryHeader::LEN - 1) as u16).to_be_bytes());
+        d
+    }
+
+    /// Build a frame for VCID 1 with the given first header pointer and MPDU data. The rest of
+    /// the frame is zero padded.
+    fn frame(counter: u32, fhp: u16, data: &[u8]) -> Frame {
+        let mut buf = vec![0u8; FRAME_LEN];
+        buf[0] = 0x56;
+        buf[1] = 0x01;
+        buf[2..5].copy_from_slice(&counter.to_be_bytes()[1..]);
+        buf[MPDU_START..MPDU_START + 2].copy_from_slice(&fhp.to_be_bytes());
+        buf[MPDU_START + 2..MPDU_START + 2 + data.len()].copy_from_slice(data);
+        Frame::decode(&buf)
+    }
+
+    fn demux(frames: Vec<Frame>) -> Vec<Vec<u8>> {
+        PacketDemux::new(frames.into_iter())
+            .with_defaults(0, false, false, false)
+            .map(|p| p.data)
+            .collect()
+    }
+
+    #[test]
+    fn padded_frames_one_packet_per_frame() {
+        let pkts: Vec<Vec<u8>> = (0..3).map(|i| packet(100 + i, i, 20, 0xaa)).collect();
+        let frames = pkts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| frame(i as u32, 0, p))
+            .collect();
+
+        assert_eq!(demux(frames), pkts);
+    }
+
+    #[test]
+    fn packet_spanning_frames() {
+        // packet 1 fills frame 0 and 10 bytes of frame 1, packet 2 follows in frame 1
+        let p1 = packet(1, 0, AVAIL + 10, 0x11);
+        let p2 = packet(2, 0, 20, 0x22);
+        let mut f1_data = p1[AVAIL..].to_vec();
+        f1_data.extend_from_slice(&p2);
+        let frames = vec![frame(0, 0, &p1[..AVAIL]), frame(1, 10, &f1_data)];
+
+        assert_eq!(demux(frames), vec![p1, p2]);
+    }
+
+    #[test]
+    fn padding_before_pointer_is_discarded() {
+        // frame 1 holds the end of packet 1, then padding, then packet 2 at the pointer
+        let p1 = packet(1, 0, AVAIL + 4, 0x11);
+        let p2 = packet(2, 0, 20, 0x22);
+        let mut f1_data = p1[AVAIL..].to_vec();
+        f1_data.extend_from_slice(&[0u8; 6]);
+        let pointer = f1_data.len() as u16;
+        f1_data.extend_from_slice(&p2);
+        let frames = vec![frame(0, 0, &p1[..AVAIL]), frame(1, pointer, &f1_data)];
+
+        assert_eq!(demux(frames), vec![p1, p2]);
+    }
+
+    #[test]
+    fn truncated_packet_is_dropped_and_resyncs() {
+        // packet 1 needs more data than frames 0 and 1 hold before frame 1's pointer
+        let p1 = packet(1, 0, AVAIL + 30, 0x11);
+        let p2 = packet(2, 0, 20, 0x22);
+        let mut f1_data = p1[AVAIL..AVAIL + 5].to_vec();
+        let pointer = f1_data.len() as u16;
+        f1_data.extend_from_slice(&p2);
+        let frames = vec![frame(0, 0, &p1[..AVAIL]), frame(1, pointer, &f1_data)];
+
+        assert_eq!(demux(frames), vec![p2]);
     }
 }
