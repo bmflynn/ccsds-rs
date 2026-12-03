@@ -22,7 +22,10 @@ struct ChannelConfig {
 
 /// Demux packets from frames.
 ///
-/// Packets are decoded in the order in which they are received, per VCID.
+/// Packets are decoded in the order in which they are received, per VCID. The demux process
+/// handles cases where packets are contiguous, i.e., the next packet header follows immediately
+/// after the current, and also where there is a single packet per frame (FHP is always 0 and
+/// the frame is 0 padded to make length).
 ///
 /// Packet data may be dropped/lost in the following cases:
 ///
