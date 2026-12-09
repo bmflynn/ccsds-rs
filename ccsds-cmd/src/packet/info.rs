@@ -12,7 +12,7 @@ use std::{
     io::{stdout, Write},
     path::Path,
 };
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
 
 #[derive(Debug, Clone)]
 pub enum Format {
@@ -80,6 +80,7 @@ fn summarize_packets(
     let mut summary = Summary::default();
 
     for packet in packets {
+        debug!(?packet.header);
         summary.total_packets += 1;
 
         let cur = packet.header.sequence_id;

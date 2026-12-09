@@ -439,6 +439,15 @@ where
                             packets: vec![packet],
                         }));
                     }
+                    // A last packet with no group to end is an incomplete group, return it now
+                    // rather than letting it swallow the packets that follow.
+                    if packet.is_last() {
+                        return Some(Ok(PacketGroup {
+                            vcid: packet.vcid,
+                            apid: packet.header.apid,
+                            packets: vec![packet],
+                        }));
+                    }
                     // start a new group with our packet
                     Some(PacketGroup {
                         vcid: packet.vcid,
@@ -447,16 +456,24 @@ where
                     })
                 }
                 Some(mut group) => {
-                    // A different (vcid, apid) indicates we're done with this group. However we
-                    // have a packet, so we must cache it for use on next iter.
+                    // A different (vcid, apid) indicates we're done with this group. A first or
+                    // standalone packet of the same apid also ends the current group, which is
+                    // incomplete because it never saw its last packet. In both cases we have a
+                    // packet, so we must cache it for use on next iter.
                     if packet.header.apid != group.packets[0].header.apid
                         || packet.vcid != group.vcid
+                        || packet.is_first()
+                        || packet.is_standalone()
                     {
                         self.cached = Some(packet);
                         return Some(Ok(group));
                     }
-                    // Adding to group we already started
+                    // Adding to group we already started. A last packet completes it.
+                    let is_last = packet.is_last();
                     group.packets.push(packet);
+                    if is_last {
+                        return Some(Ok(group));
+                    }
                     Some(group)
                 }
             };
@@ -568,6 +585,96 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].vcid, Some(1));
         assert_eq!(groups[1].vcid, Some(2));
+    }
+
+    /// Make a packet for apid 1369 with sequence `flags` (see `PrimaryHeader::SEQ_*`) and
+    /// sequence id `seq`.
+    fn seq_packet(flags: u8, seq: u8) -> Packet {
+        #[rustfmt::skip]
+        let dat: [u8; 15] = [
+            0xd, 0x59, (flags << 6), seq, 0x0, 0x8, 0x52, 0xc0, 0x0, 0x0, 0x0, 0xa7, 0x0, 0xdb, 0xff,
+        ];
+        Packet::decode(&dat).unwrap()
+    }
+
+    fn group_flags(groups: &[PacketGroup]) -> Vec<Vec<u8>> {
+        groups
+            .iter()
+            .map(|g| g.packets.iter().map(|p| p.header.sequence_flags).collect())
+            .collect()
+    }
+
+    #[test]
+    fn groups_split_on_sequence_flags() {
+        const FIRST: u8 = PrimaryHeader::SEQ_FIRST;
+        const CONT: u8 = PrimaryHeader::SEQ_CONTINUATION;
+        const LAST: u8 = PrimaryHeader::SEQ_LAST;
+        // Two back to back groups of the same apid, i.e., no apid change to end the first
+        let packets = vec![
+            seq_packet(FIRST, 0),
+            seq_packet(CONT, 1),
+            seq_packet(CONT, 2),
+            seq_packet(LAST, 3),
+            seq_packet(FIRST, 4),
+            seq_packet(CONT, 5),
+            seq_packet(LAST, 6),
+        ];
+        let groups: Vec<_> = collect_groups(packets.into_iter())
+            .map(|g| g.unwrap())
+            .collect();
+
+        assert_eq!(
+            group_flags(&groups),
+            vec![vec![FIRST, CONT, CONT, LAST], vec![FIRST, CONT, LAST]]
+        );
+        assert!(groups.iter().all(PacketGroup::complete));
+    }
+
+    #[test]
+    fn group_missing_last_is_incomplete() {
+        const FIRST: u8 = PrimaryHeader::SEQ_FIRST;
+        const CONT: u8 = PrimaryHeader::SEQ_CONTINUATION;
+        const LAST: u8 = PrimaryHeader::SEQ_LAST;
+        // The last packet of the first group was lost
+        let packets = vec![
+            seq_packet(FIRST, 0),
+            seq_packet(CONT, 1),
+            seq_packet(FIRST, 3),
+            seq_packet(LAST, 4),
+        ];
+        let groups: Vec<_> = collect_groups(packets.into_iter())
+            .map(|g| g.unwrap())
+            .collect();
+
+        assert_eq!(
+            group_flags(&groups),
+            vec![vec![FIRST, CONT], vec![FIRST, LAST]]
+        );
+        assert!(!groups[0].complete());
+        assert!(groups[1].complete());
+    }
+
+    #[test]
+    fn stray_last_and_standalone_are_their_own_groups() {
+        const FIRST: u8 = PrimaryHeader::SEQ_FIRST;
+        const LAST: u8 = PrimaryHeader::SEQ_LAST;
+        const STANDALONE: u8 = PrimaryHeader::SEQ_UNSEGMENTED;
+        // A last with no group, a standalone after an open group, then a normal group
+        let packets = vec![
+            seq_packet(LAST, 0),
+            seq_packet(FIRST, 1),
+            seq_packet(STANDALONE, 2),
+            seq_packet(FIRST, 3),
+            seq_packet(LAST, 4),
+        ];
+        let groups: Vec<_> = collect_groups(packets.into_iter())
+            .map(|g| g.unwrap())
+            .collect();
+
+        assert_eq!(
+            group_flags(&groups),
+            vec![vec![LAST], vec![FIRST], vec![STANDALONE], vec![FIRST, LAST]]
+        );
     }
 
     #[test]
