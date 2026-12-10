@@ -100,6 +100,7 @@ pub struct Decoder {
     num_day: usize,
     num_submillis: usize,
     len: usize,
+    offset: usize,
 }
 
 impl Decoder {
@@ -121,7 +122,14 @@ impl Decoder {
             num_day,
             num_submillis,
             len: num_day + num_submillis + 4,
+            offset: 0,
         }
+    }
+
+    /// Use the provided timecode byte offset.
+    pub fn with_offset(mut self, o: usize) -> Self {
+        self.offset = o;
+        self
     }
 
     /// Use the provided epoch (UTC).

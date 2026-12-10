@@ -43,7 +43,7 @@ The stage functions live in `framing/pipeline/`. The trait-based implementations
 
 `Packet` holds the primary header plus raw bytes. `spacepacket/merge.rs` and `summary.rs` provide time-ordered merge and per-APID summaries. `timecode/` has CDS and CUC decoders. `spacepacket/timecode.rs` builds a per-APID time decoder from spacecraft config. Merge needs an 8 byte CDS timecode at the start of the secondary header.
 
-CUC `fine_nanos` of 0 means 1 ns per fine count. The rule lives in `decode_cuc` (`timecode/cuc.rs`), so a config that omits `fineNanos` still decodes fine time.
+CUC `fine_nanos` of 0 means the standard binary fraction of a second (`1e9 / 256^num_fine` ns per count). The rule lives in `decode_cuc` (`timecode/cuc.rs`), so a config that omits `fineNanos` still decodes fine time.
 
 ### `ccsds-cmd`
 

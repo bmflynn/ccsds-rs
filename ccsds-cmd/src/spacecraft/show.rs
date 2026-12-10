@@ -134,12 +134,13 @@ fn build_view(sc: &Spacecraft) -> View {
                 day_length,
                 submillis_length,
                 self_identifying,
+                offset,
             } => TimecodeView {
                 name: name.clone(),
                 format: "cds".to_string(),
                 epoch: epoch.clone(),
                 params: format!(
-                    "day_length={day_length} submillis_length={submillis_length} self_identifying={}",
+                    "day_length={day_length} submillis_length={submillis_length} self_identifying={} offset={offset}",
                     yes_no(*self_identifying)
                 ),
             },
@@ -149,12 +150,13 @@ fn build_view(sc: &Spacecraft) -> View {
                 fine_length,
                 fine_nanos,
                 self_identifying,
+                offset,
             } => TimecodeView {
                 name: name.clone(),
                 format: "cuc".to_string(),
                 epoch: epoch.clone(),
                 params: format!(
-                    "basic_length={basic_length} fine_length={fine_length} fine_nanos={fine_nanos} self_identifying={}",
+                    "basic_length={basic_length} fine_length={fine_length} fine_nanos={fine_nanos} self_identifying={} offset={offset}",
                     yes_no(*self_identifying)
                 ),
             },
@@ -314,7 +316,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("cds                   cds     1958-01-01T00:00:00Z  day_length=2 submillis_length=2 self_identifying=no\n"),
+            out.contains("cds                   cds     1958-01-01T00:00:00Z  day_length=2 submillis_length=2 self_identifying=no offset=0\n"),
             "{out}"
         );
     }

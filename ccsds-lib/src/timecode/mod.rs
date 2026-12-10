@@ -33,6 +33,7 @@ pub fn decoder_with_config(tc: &TimecodeConfig) -> Result<Box<dyn TimecodeDecode
             day_length,
             submillis_length,
             self_identifying,
+            offset,
         } => {
             let epoch = Epoch::from_format_str(epoch, "%Y-%m-%dT%H:%M:%SZ")
                 .map_err(|_| Error::Config("invalid timestamp".to_string()))?;
@@ -41,7 +42,8 @@ pub fn decoder_with_config(tc: &TimecodeConfig) -> Result<Box<dyn TimecodeDecode
             } else {
                 Box::new(
                     cds::Decoder::new(*day_length, *submillis_length)
-                        .with_epoch(epoch.to_unix_seconds()),
+                        .with_epoch(epoch.to_unix_seconds())
+                        .with_offset(*offset),
                 )
             })
         }
@@ -51,11 +53,16 @@ pub fn decoder_with_config(tc: &TimecodeConfig) -> Result<Box<dyn TimecodeDecode
             fine_length,
             fine_nanos,
             self_identifying,
+            offset,
         } => {
             let epoch = Epoch::from_format_str(epoch, "%Y-%m-%dT%H:%M:%SZ")
                 .map_err(|_| Error::Config("invalid timestamp".to_string()))?;
             Ok(if *self_identifying {
-                Box::new(cuc::PFieldDecoder::default().with_epoch(epoch.to_unix_seconds()))
+                Box::new(
+                    cuc::PFieldDecoder::default()
+                        .with_epoch(epoch.to_tai_seconds())
+                        .with_offset(*offset),
+                )
             } else {
                 let len = *basic_length;
                 if len == 0 {
@@ -63,7 +70,9 @@ pub fn decoder_with_config(tc: &TimecodeConfig) -> Result<Box<dyn TimecodeDecode
                         "CUC timecode basic length must be >= 1".to_string(),
                     ));
                 }
-                let mut decoder = cuc::Decoder::new(len).with_epoch(epoch.to_unix_seconds());
+                let mut decoder = cuc::Decoder::new(len)
+                    .with_epoch(epoch.to_tai_seconds())
+                    .with_offset(*offset);
                 if *fine_length != 0 {
                     decoder = decoder.with_fine_time(*fine_length, *fine_nanos)
                 }
