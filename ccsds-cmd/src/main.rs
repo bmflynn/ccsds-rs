@@ -30,6 +30,9 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    /// Logging level
+    #[arg(short, long, default_value = "info")]
+    logging: String,
     #[command(subcommand)]
     command: Commands,
 }
@@ -344,9 +347,7 @@ fn main() -> Result<()> {
         .with_writer(stderr)
         .with_ansi(false)
         .without_time()
-        .with_env_filter(
-            EnvFilter::try_from_env("CCSDS_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(EnvFilter::new(format!("none,ccsds={}", cli.logging)))
         .init();
 
     debug!(
